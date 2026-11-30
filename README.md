@@ -92,4 +92,56 @@ per event — same format as the Distributed Anomaly Detection Engine's logs).
   where you'd need incremental materialization or a proper orchestrator
   (Airflow/Dagster) instead of a single Python script.
 
+## Step 8: Entity Deduplication (3-stage NLP + Embedding + LLM pipeline)
 
+```bash
+python run_dedup.py              # all 3 stages (from project root)
+python run_dedup.py --stage 1    # Stage 1 only (zero deps, stdlib)
+python run_dedup.py --persist    # write entity_records table to customer360.db
+python run_dedup.py --verbose    # print sample pairs / clusters
+```
+
+### What it does
+
+Identifies duplicate customer/entity records across CRM, ERP and support
+sources using a 3-stage escalation pipeline. Each stage adds precision while
+prior stages handle the easy cases cheaply.
+
+| Stage | Method | Deps | Speed | P / R / F1 |
+|---|---|---|---|---|
+| 1 | TF-IDF cosine + Levenshtein ratio | stdlib only | ~5 ms | 100% / 100% / 100% |
+| 2 | sentence-transformers + DBSCAN | sentence-transformers, scikit-learn | ~6 s (1st run) | 100% / 96.9% / 98.4% |
+| 3 | LLM resolver (gpt-4o-mini / claude-haiku) | openai or anthropic | ~0 ms (mock) | 100% / 100% / 100% |
+
+Silhouette score: **0.802** (Stage 2 cluster quality).
+
+### Dataset
+- 61 canonical B2B entities × 1–3 source copies = 115 records with 65 true duplicate pairs
+- Mutations: name abbreviations (J. Smith), casing variants, company abbreviations (Tech vs Technologies), city aliases (NYC vs New York City)
+- `true_id` field enables precision/recall measurement against ground truth
+
+### Module layout
+
+```
+customer360/dedup/
+  __init__.py              exports for all 3 stages
+  synthetic_entities.py    60 canonical entities + mutation engine
+  stage1_tfidf.py          text normalization, TF-IDF cosine, Levenshtein, blocking
+  stage2_clustering.py     sentence-transformers embeddings + DBSCAN (graceful fallback)
+  stage3_llm_resolver.py   LLM-grounded resolution for borderline pairs (mock fallback)
+run_dedup.py               orchestration script (project root)
+```
+
+### Graceful degradation
+- Stage 2 falls back: `sentence-transformers + DBSCAN` → `TF-IDF + DBSCAN` → `connected-components (no sklearn)`
+- Stage 3 falls back: `OpenAI` → `Anthropic` → `rule-based mock` (no API key needed for demo)
+
+### Design decisions
+
+- **Blocking before O(n²) comparison**: Stage 1 uses a 3-char name-prefix block plus email-domain block, reducing comparisons from n² to manageable subsets. Flag the tradeoff if asked "would this scale to 5M records?" — LSH or min-hash blocking would replace the prefix block.
+- **Borderline escalation, not full LLM pass**: Only pairs in the 0.65–0.92 combined-score range are sent to Stage 3. Confident matches (≥0.92) and clear non-matches (<0.35) are handled by Stage 1 alone, keeping API costs near zero.
+- **Email as a discriminative key**: The mock resolver (and LLM prompt) treat exact email matches as near-certain same-entity — email is the strongest single-field signal in B2B customer data, more reliable than name or company alone.
+- **Stage 1 is intentionally high-recall, not high-precision**: It is a *candidate generator*, not a final decision-maker. False positives from Stage 1 are cheap; false negatives (missed duplicates) are expensive. The escalation pipeline then filters false positives.
+
+## Next steps (not yet built)
+- Step 9 (optional): Thin FastAPI/Streamlit query layer over the materialized tables
